@@ -1,4 +1,4 @@
-# MGGangSTR
+# MG-GangSTR
 
 Optimize read pairing and alignment and check output stream errors
 
