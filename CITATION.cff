@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this software and the original papers listed in the README."
+type: software
+title: "MGGangSTR"
+authors:
+  - name: "MikeGong1"
+repository-code: "https://github.com/MikeGong1/MGGangSTR"
+commit: "c6af074069dd38d722267ee5e6ea0d31def5d944"
+url: "https://github.com/MikeGong1/MGGangSTR/tree/c6af074069dd38d722267ee5e6ea0d31def5d944"
