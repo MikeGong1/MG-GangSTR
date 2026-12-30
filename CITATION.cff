@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  Mousavi et al. Profiling the genome-wide landscape of tandem repeat expansions. Nucleic Acids Research, 2019.
+  https://doi.org/10.1093/nar/gkz501
 type: software
 title: "MGGangSTR"
 authors:
