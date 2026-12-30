@@ -44,6 +44,7 @@ A read class consists of:
  */
 class ReadClass {
   friend class ReadClassTest;
+  friend class LikelihoodMaximizer;
  public:
   constexpr static double NEG_INF = -25; // TODO make smaller?
   ReadClass();
@@ -75,7 +76,7 @@ class ReadClass {
 
  protected:
   // Calculate log probability P(datapoint | allele)
-  bool GetAlleleLogLikelihood(const int32_t& allele, const int32_t& data,
+  virtual bool GetAlleleLogLikelihood(const int32_t& allele, const int32_t& data,
 			      const int32_t& read_len, const int32_t& motif_len,
 			      const int32_t& ref_count,
 			      double* allele_ll);
@@ -104,6 +105,12 @@ class ReadClass {
   constexpr static double allele2_weight_ = 0.5;
 
  private:
+  // Original evidence only. Resampling uses the separate ordered draw table.
+  void PrepareGrid(int32_t low, int32_t high, int32_t read_len, int32_t motif_len, int32_t ref_count);
+  int32_t grid_low_ = 0;
+  std::vector<double> columns_;
+  std::vector<size_t> valid_rows_;
+
   // Calculate class probability for an allele - implemented in children classes
   virtual bool GetLogClassProb(const int32_t& allele,
 			       const int32_t& read_len, const int32_t& motif_len,

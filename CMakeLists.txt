@@ -18,8 +18,18 @@ configure_file(GangSTRConfig.h.in GangSTRConfig.h)
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
+# Do not contract operations inside the dispatched likelihood kernels.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-ffp-contract=off -fno-fast-math)
+endif()
+
 ######################### htslib and dependencies ############################
 
+set(GANGSTR_PREFIX "" CACHE PATH "Use the headers and libraries in an existing GangSTR environment")
+if(GANGSTR_PREFIX)
+  include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${GANGSTR_PREFIX}/include)
+  link_directories(${GANGSTR_PREFIX}/lib)
+else()
 ExternalProject_Add(pnlopt
         PREFIX ${CMAKE_BINARY_DIR}/thirdparty/nlopt
         GIT_REPOSITORY "https://github.com/stevengj/nlopt.git"
@@ -74,6 +84,7 @@ include_directories(${CMAKE_BINARY_DIR}/thirdparty/htslib/include)
 include_directories(${CMAKE_BINARY_DIR}/thirdparty/zlib/include)
 set(zlib_static ${CMAKE_BINARY_DIR}/thirdparty/zlib/lib/libz.a)
 add_dependencies(htslib zlib)
+endif()
 
 set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
 set(THREADS_PREFER_PTHREAD_FLAG TRUE)
@@ -103,8 +114,10 @@ target_link_libraries(GangSTR gsl)
 #target_link_libraries (GangSTR ${CMAKE_THREAD_LIBS_INIT} gstr )
 install(TARGETS GangSTR DESTINATION bin)
 
-add_dependencies(htslib zlib)
-add_dependencies(gstr htslib pnlopt pgsl)
+if(NOT GANGSTR_PREFIX)
+  add_dependencies(htslib zlib)
+  add_dependencies(gstr htslib pnlopt pgsl)
+endif()
 
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "") #required
 

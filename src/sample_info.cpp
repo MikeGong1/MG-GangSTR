@@ -224,6 +224,7 @@ void SampleInfo::PrintSampleInfo(const std::string& logfilename) {
   // now print to log file
   ofstream sample_log_file;
   sample_log_file.open(logfilename.c_str());
+  if (!sample_log_file) PrintMessageDieOnError("Could not open sample statistics", M_ERROR, false);
   sample_log_file << "Sample\tMeanCoverage\tInsMean\tInsSdev\tReadLen";
   for (int i=0; i<numgc; i++) {
     sample_log_file << "\tCoverage-GCBin-"<< i;
@@ -241,6 +242,8 @@ void SampleInfo::PrintSampleInfo(const std::string& logfilename) {
     }
     sample_log_file << "\n";
   }
+  sample_log_file.close();
+  if (!sample_log_file) PrintMessageDieOnError("Could not write or close sample statistics", M_ERROR, false);
 }
 
 const int32_t SampleInfo::GetReadLength() {
@@ -291,11 +294,7 @@ const bool SampleInfo::GetIsCustomRG() {
   return custom_read_groups;
 }
 
-const std::string SampleInfo::GetSampleFromID(const std::string& rgid) {
-  for (map<std::string,std::string>::iterator it = rg_ids_to_sample.begin(); 
-       it != rg_ids_to_sample.end(); ++it){
-    //cerr << it->first << " " << it->second<< endl;
-  } 
+const std::string& SampleInfo::GetSampleFromID(const std::string& rgid) {
   return rg_ids_to_sample[rgid];
 }
 

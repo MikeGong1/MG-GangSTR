@@ -46,6 +46,8 @@ bool RegionReader::GetNextRegion(Locus* locus) {
   std::string offtarget_str;
   bool stat;
   if (!std::getline(*freader, line)) {
+    if (freader->bad() || !freader->eof())
+      PrintMessageDieOnError("Could not read regions file", M_ERROR, false);
     return false;
   }
   split_by_delim(line, '\t', items);
@@ -89,8 +91,11 @@ bool RegionReader::GetNextRegion(Locus* locus) {
 void RegionReader::Reset(){
   freader->clear();
   freader->seekg(0, ios::beg);
+  if (!*freader) PrintMessageDieOnError("Could not rewind regions file", M_ERROR, false);
 }
 RegionReader::~RegionReader() {
+  freader->clear();  // Normal EOF sets failbit on the last getline.
   freader->close();
+  if (freader->fail()) PrintMessageDieOnError("Could not close regions file", M_ERROR, false);
   delete freader;
 }

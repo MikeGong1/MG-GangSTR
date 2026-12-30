@@ -82,6 +82,10 @@ s_profile* ssw_init (const int8_t* read, const int32_t readLen, const int8_t* ma
 */
 void init_destroy (s_profile* p);
 
+// For primary-only searches on one query and a growing reference prefix.
+// Each successive reference must retain all previously shared columns.
+void ssw_share_prefix(s_profile* p, int32_t columns, int word_only);
+
 // @function	ssw alignment.
 /*!	@function	Do Striped Smith-Waterman alignment.
 	@param	prof	pointer to the query profile structure

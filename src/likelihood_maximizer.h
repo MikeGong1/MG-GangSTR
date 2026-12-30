@@ -45,6 +45,7 @@ using namespace std;
 struct ReadRecord{
   int32_t data;
   ReadType read_type;
+  size_t row = 0;  // Row of the original evidence in the locus-local bootstrap table.
 };
 
 // constant strings to check for sex chrom
@@ -126,13 +127,14 @@ class LikelihoodMaximizer {
   void PrintReadPool();
 
   // Resample read pool with replacement
-  void ResampleReadPool();
+  void ResampleReadPool(bool cached_grid = false);
 
  protected:
   // Other params -> Made public for gslNegLikelihood to have access
   const Options* options;
   const std::string sex; // {"M", "F", "U"}
  private:
+  struct BootstrapGrid;
   double obj_cov; // TODO: This is a placeholder, until we figure out how to pass coverage through sample info
   EnclosingClass enclosing_class_;
   FRRClass frr_class_;

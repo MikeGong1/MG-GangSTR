@@ -21,6 +21,7 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 #include <string>
 #include <sstream>
 
+#include "src/common.h"
 #include "src/vcf_writer.h"
 
 #include <set>
@@ -34,6 +35,7 @@ VCFWriter::VCFWriter(const std::string& _vcffile,
   sample_info = &_sample_info;
   include_ggl = _include_ggl;
   writer_.open(_vcffile.c_str());
+  if (!writer_) PrintMessageDieOnError("Could not open VCF", M_ERROR, false);
   // Write header
   writer_ << "##fileformat=VCFv4.1" << std::endl;
   writer_ << "##command=" << full_command << std::endl;
@@ -77,6 +79,7 @@ VCFWriter::VCFWriter(const std::string& _vcffile,
   }
   writer_ << endl;
   writer_.flush();
+  if (!writer_) PrintMessageDieOnError("Could not write VCF header", M_ERROR, false);
 }
 
 void VCFWriter::WriteRecord(Locus& locus) {
@@ -186,6 +189,7 @@ void VCFWriter::WriteRecord(Locus& locus) {
   }
   writer_ << endl;
   writer_.flush();
+  if (!writer_) PrintMessageDieOnError("Could not write VCF record", M_ERROR, false);
 }
 
 // F(j/k) = (k*(k+1)/2)+j
@@ -224,4 +228,5 @@ const std::string VCFWriter::GetGGLString(Locus& locus, const std::string& samp)
 
 VCFWriter::~VCFWriter() {
   writer_.close();
+  if (!writer_) PrintMessageDieOnError("Could not close VCF", M_ERROR, false);
 }

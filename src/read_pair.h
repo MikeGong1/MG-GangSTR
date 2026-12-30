@@ -40,9 +40,10 @@ class ReadPair {
   ReadPair();
   virtual ~ReadPair();
 
-  std::string rgid;
-  BamAlignment read1;
-  BamAlignment read2;
+  // The sample map is owned by the extractor and outlives its locus pairs.
+  const std::string* sample = nullptr;
+  // Mate rescue is the only consumer of an alignment after classification.
+  std::unique_ptr<BamAlignment> read1;
   ReadType read_type;
   int32_t data_value;
   int32_t max_nCopy;    // maximum nCopy among two reads (used for flanking heuristic)

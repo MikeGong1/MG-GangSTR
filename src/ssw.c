@@ -76,6 +76,28 @@ typedef struct {
 	int32_t length;
 } cigar;
 
+// A striped column is independent of all earlier columns once H, E and
+// the first best endpoint have been preserved. Lazy F ends in the column.
+typedef struct {
+    __m128i *rows, mark;
+    int32_t columns, end_ref, gain;
+    uint16_t max;
+} frontier;
+
+static void save_frontier(frontier* f, int32_t columns, int32_t segLen,
+                          const __m128i* h, const __m128i* e, const __m128i* best,
+                          __m128i mark, uint16_t max, int32_t end_ref) {
+    size_t bytes = segLen * sizeof(*h);
+    if (!f->rows) f->rows = malloc(3 * bytes);
+    memcpy(f->rows, h, bytes);
+    memcpy(f->rows + segLen, e, bytes);
+    memcpy(f->rows + 2*segLen, best, bytes);
+    f->mark = mark;
+    f->columns = columns;
+    f->max = max;
+    f->end_ref = end_ref;
+}
+
 struct _profile{
 	__m128i* profile_byte;	// 0: none
 	__m128i* profile_word;	// 0: none
@@ -84,6 +106,9 @@ struct _profile{
 	int32_t readLen;
 	int32_t n;
 	uint8_t bias;
+    int32_t save_at;
+    int word_only;
+    frontier* cache;
 };
 
 /* array index is an ASCII character value from a CIGAR, 
@@ -170,7 +195,7 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 												   alignment beginning point. If this score
 												   is set to 0, it will not be used */
 	 						 uint8_t bias,  /* Shift 0 point to a positive value. */
-							 int32_t maskLen) {
+							 int32_t maskLen, frontier* shared, int32_t save_at) {
 
 // Put the largest number of the 16 numbers in vm into m.
 #define max16(m, vm) (vm) = _mm_max_epu8((vm), _mm_srli_si128((vm), 8)); \
@@ -185,10 +210,7 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 	int32_t segLen = (readLen + 15) / 16; /* number of segment */
 
 	/* array to record the largest score of each reference position */
-	uint8_t* maxColumn = (uint8_t*) calloc(refLen, 1);
-
-	/* array to record the alignment read ending position of the largest score of each reference position */
-	int32_t* end_read_column = (int32_t*) calloc(refLen, sizeof(int32_t));
+	uint8_t* maxColumn = maskLen < 0 ? NULL : (uint8_t*) calloc(refLen, 1);
 
 	/* Define 16 byte 0 vector. */
 	__m128i vZero = _mm_set1_epi32(0);
@@ -219,6 +241,16 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 		end = -1;
 		step = -1;
 	}
+    if (shared && shared->columns) {
+        size_t bytes = segLen * sizeof(__m128i);
+        memcpy(pvHStore, shared->rows, bytes);
+        memcpy(pvE, shared->rows + segLen, bytes);
+        memcpy(pvHmax, shared->rows + 2*segLen, bytes);
+        vMaxScore = vMaxMark = shared->mark;
+        max = shared->max;
+        end_ref = shared->end_ref;
+        begin = shared->columns;
+    }
 	for (i = begin; LIKELY(i != end); i += step) {
 		int32_t cmp;
 		__m128i e, vF = vZero, vMaxColumn = vZero; /* Initialize F value to 0.
@@ -315,9 +347,30 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 			}
 		}
 
-		/* Record the max score of current column. */
-		max16(maxColumn[i], vMaxColumn);
-		if (maxColumn[i] == terminate) break;
+        if (i + 1 == save_at && shared)
+            save_frontier(shared, save_at, segLen, pvHStore, pvE, pvHmax,
+                          vMaxMark, max, end_ref);
+
+        // A future local path either crosses this column or starts at zero.
+        // Each remaining reference base can add at most one substitution.
+        // The first endpoint wins ties, and secondary scores are not requested.
+        if (shared && (i & 15) == 15) {
+            int64_t room = (int64_t)(refLen - i - 1) * shared->gain;
+            if (room <= max) {
+                uint8_t here;
+                max16(here, vMaxColumn);
+                if (here + room <= max) break;
+            }
+        }
+
+		/* Primary-only forward scans cannot reach the unsigned -1
+		   terminator. Reverse scans still need the exact stopping column. */
+		if (maxColumn || ref_dir) {
+			uint8_t current;
+			max16(current, vMaxColumn);
+			if (maxColumn) maxColumn[i] = current;
+			if (current == terminate) break;
+		}
 	}
 
 	/* Trace the alignment ending position on read. */
@@ -341,6 +394,9 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 	bests[0].score = max + bias >= 255 ? 255 : max;
 	bests[0].ref = end_ref;
 	bests[0].read = end_read;
+	if (maskLen < 0) {
+		return bests;
+	}
 
 	bests[1].score = 0;
 	bests[1].ref = 0;
@@ -362,7 +418,6 @@ static alignment_end* sw_sse2_byte (const int8_t* ref,
 	}
 
 	free(maxColumn);
-	free(end_read_column);
 	return bests;
 }
 
@@ -398,7 +453,7 @@ static alignment_end* sw_sse2_word (const int8_t* ref,
 							 const uint8_t weight_gapE, /* will be used as - */
 							 const __m128i* vProfile,
 							 uint16_t terminate,
-							 int32_t maskLen) {
+							 int32_t maskLen, frontier* shared, int32_t save_at) {
 
 #define max8(m, vm) (vm) = _mm_max_epi16((vm), _mm_srli_si128((vm), 8)); \
 					(vm) = _mm_max_epi16((vm), _mm_srli_si128((vm), 4)); \
@@ -411,10 +466,7 @@ static alignment_end* sw_sse2_word (const int8_t* ref,
 	int32_t segLen = (readLen + 7) / 8; /* number of segment */
 
 	/* array to record the largest score of each reference position */
-	uint16_t* maxColumn = (uint16_t*) calloc(refLen, 2);
-
-	/* array to record the alignment read ending position of the largest score of each reference position */
-	int32_t* end_read_column = (int32_t*) calloc(refLen, sizeof(int32_t));
+	uint16_t* maxColumn = maskLen < 0 ? NULL : (uint16_t*) calloc(refLen, 2);
 
 	/* Define 16 byte 0 vector. */
 	__m128i vZero = _mm_set1_epi32(0);
@@ -442,6 +494,16 @@ static alignment_end* sw_sse2_word (const int8_t* ref,
 		end = -1;
 		step = -1;
 	}
+    if (shared && shared->columns) {
+        size_t bytes = segLen * sizeof(__m128i);
+        memcpy(pvHStore, shared->rows, bytes);
+        memcpy(pvE, shared->rows + segLen, bytes);
+        memcpy(pvHmax, shared->rows + 2*segLen, bytes);
+        vMaxScore = vMaxMark = shared->mark;
+        max = shared->max;
+        end_ref = shared->end_ref;
+        begin = shared->columns;
+    }
 	for (i = begin; LIKELY(i != end); i += step) {
 		int32_t cmp;
 		__m128i e, vF = vZero; /* Initialize F value to 0.
@@ -517,9 +579,30 @@ end:
 			}
 		}
 
-		/* Record the max score of current column. */
-		max8(maxColumn[i], vMaxColumn);
-		if (maxColumn[i] == terminate) break;
+        if (i + 1 == save_at && shared)
+            save_frontier(shared, save_at, segLen, pvHStore, pvE, pvHmax,
+                          vMaxMark, max, end_ref);
+
+        // A future local path either crosses this column or starts at zero.
+        // Each remaining reference base can add at most one substitution.
+        // The first endpoint wins ties, and secondary scores are not requested.
+        if (shared && (i & 15) == 15) {
+            int64_t room = (int64_t)(refLen - i - 1) * shared->gain;
+            if (room <= max) {
+                uint16_t here;
+                max8(here, vMaxColumn);
+                if (here + room <= max) break;
+            }
+        }
+
+		/* Primary-only forward scans cannot reach the unsigned -1
+		   terminator. Reverse scans still need the exact stopping column. */
+		if (maxColumn || ref_dir) {
+			uint16_t current;
+			max8(current, vMaxColumn);
+			if (maxColumn) maxColumn[i] = current;
+			if (current == terminate) break;
+		}
 	}
 
 	/* Trace the alignment ending position on read. */
@@ -543,6 +626,9 @@ end:
 	bests[0].score = max;
 	bests[0].ref = end_ref;
 	bests[0].read = end_read;
+	if (maskLen < 0) {
+		return bests;
+	}
 
 	bests[1].score = 0;
 	bests[1].ref = 0;
@@ -564,7 +650,6 @@ end:
 	}
 
 	free(maxColumn);
-	free(end_read_column);
 	return bests;
 }
 
@@ -792,7 +877,23 @@ s_profile* ssw_init (const int8_t* read, const int32_t readLen, const int8_t* ma
 	return p;
 }
 
+void ssw_share_prefix(s_profile* p, int32_t columns, int word_only) {
+    if (!p->cache) {
+        p->cache = calloc(2, sizeof(frontier));
+        for (int i=0; i<p->n*p->n; ++i)
+            if (p->mat[i] > p->cache[0].gain)
+                p->cache[0].gain = p->cache[1].gain = p->mat[i];
+    }
+    p->save_at = columns;
+    p->word_only = word_only;
+}
+
 void init_destroy (s_profile* p) {
+    if (p->cache) {
+        free(p->cache[0].rows);
+        free(p->cache[1].rows);
+        free(p->cache);
+    }
 	free(p->profile_byte);
 	free(p->profile_word);
 	free(p);
@@ -818,16 +919,16 @@ s_align* ssw_align (const s_profile* prof,
 	r->read_begin1 = -1;
 	r->cigar = 0;
 	r->cigarLen = 0;
-	if (maskLen < 15) {
+	if (maskLen >= 0 && maskLen < 15) {
 		fprintf(stderr, "When maskLen < 15, the function ssw_align doesn't return 2nd best alignment information.\n");
 	}
 
 	// Find the alignment scores and ending positions
-	if (prof->profile_byte) {
-		bests = sw_sse2_byte(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_byte, -1, prof->bias, maskLen);
+	if (prof->profile_byte && !prof->word_only) {
+		bests = sw_sse2_byte(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_byte, -1, prof->bias, maskLen, prof->cache, prof->save_at);
 		if (prof->profile_word && bests[0].score == 255) {
 			free(bests);
-			bests = sw_sse2_word(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_word, -1, maskLen);
+			bests = sw_sse2_word(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_word, -1, maskLen, prof->cache ? prof->cache + 1 : NULL, prof->save_at);
 			word = 1;
 		} else if (bests[0].score == 255) {
 			fprintf(stderr, "Please set 2 to the score_size parameter of the function ssw_init, otherwise the alignment results will be incorrect.\n");
@@ -835,7 +936,7 @@ s_align* ssw_align (const s_profile* prof,
 			return NULL;
 		}
 	}else if (prof->profile_word) {
-		bests = sw_sse2_word(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_word, -1, maskLen);
+		bests = sw_sse2_word(ref, 0, refLen, readLen, weight_gapO, weight_gapE, prof->profile_word, -1, maskLen, prof->cache ? prof->cache + 1 : NULL, prof->save_at);
 		word = 1;
 	}else {
 		fprintf(stderr, "Please call the function ssw_init before ssw_align.\n");
@@ -853,16 +954,16 @@ s_align* ssw_align (const s_profile* prof,
 		r->ref_end2 = -1;
 	}
 	free(bests);
-	if (flag == 0 || (flag == 2 && r->score1 < filters)) goto end;
+	if (flag == 0 || ((flag == 2 || maskLen < 0) && r->score1 < filters)) goto end;
 
 	// Find the beginning position of the best alignment.
 	read_reverse = seq_reverse(prof->read, r->read_end1);
 	if (word == 0) {
 		vP = qP_byte(read_reverse, prof->mat, r->read_end1 + 1, prof->n, prof->bias);
-		bests_reverse = sw_sse2_byte(ref, 1, r->ref_end1 + 1, r->read_end1 + 1, weight_gapO, weight_gapE, vP, r->score1, prof->bias, maskLen);
+		bests_reverse = sw_sse2_byte(ref, 1, r->ref_end1 + 1, r->read_end1 + 1, weight_gapO, weight_gapE, vP, r->score1, prof->bias, maskLen, NULL, 0);
 	} else {
 		vP = qP_word(read_reverse, prof->mat, r->read_end1 + 1, prof->n);
-		bests_reverse = sw_sse2_word(ref, 1, r->ref_end1 + 1, r->read_end1 + 1, weight_gapO, weight_gapE, vP, r->score1, maskLen);
+		bests_reverse = sw_sse2_word(ref, 1, r->ref_end1 + 1, r->read_end1 + 1, weight_gapO, weight_gapE, vP, r->score1, maskLen, NULL, 0);
 	}
 	free(vP);
 	free(read_reverse);

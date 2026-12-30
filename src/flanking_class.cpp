@@ -80,32 +80,6 @@ bool FlankingClass::GetAlleleLogLikelihood(const int32_t& allele,
 }
 
 
-bool FlankingClass::GetClassLogLikelihood(const int32_t& allele1,
-				      const int32_t& allele2,
-				      const int32_t& read_len, const int32_t& motif_len,
-				      const int32_t& ref_count, const int32_t& ploidy,
-				      double* class_ll) {
-  *class_ll = 0;
-  double samp_log_likelihood, a1_ll, a2_ll;
-  for (std::vector<int32_t>::iterator data_it = read_class_data_.begin();
-       data_it != read_class_data_.end();
-       data_it++) {
-    if (!FlankingClass::GetAlleleLogLikelihood(allele1, *data_it, read_len, motif_len, ref_count, &a1_ll)) {
-      return false;
-    }
-    if (!FlankingClass::GetAlleleLogLikelihood(allele2, *data_it, read_len, motif_len, ref_count, &a2_ll)) {
-      return false;
-    }
-    if (ploidy == 2){
-      *class_ll += fast_log_sum_exp(log(allele1_weight_)+a1_ll, log(allele2_weight_)+a2_ll);
-  	}
-    else if (ploidy == 1){
-      *class_ll += log(allele1_weight_) + a1_ll;
-    }
-  }
-  return true;
-}
-
 bool FlankingClass::GetGridBoundaries(int32_t* min_allele, int32_t* max_allele) {
   if (read_class_data_.empty()) return false;
   // For flanking, only care about pushing the max allele size

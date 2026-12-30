@@ -22,7 +22,9 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <gsl/gsl_multimin.h>
 #include <gsl/gsl_siman.h>
+#include "src/common.h"
 #include "src/likelihood_maximizer.h"
+#include "src/cpu_kernels.h"
 #include "src/mathops.h"
 #include "src/realignment.h" // for MARGIN
 #include <iostream>
@@ -48,6 +50,7 @@ LikelihoodMaximizer::LikelihoodMaximizer(const Options& _options, const SamplePr
   // Set up output file
   if (options->output_bootstrap) {
     bsfile_.open((options->outprefix + ".bootstrap.tab").c_str());
+    if (!bsfile_) PrintMessageDieOnError("Could not open bootstrap data", M_ERROR, false);
   }
 
   // Setup random number generator
@@ -178,15 +181,20 @@ void LikelihoodMaximizer::PrintReadPool(){
   }
 }
 
-void LikelihoodMaximizer::ResampleReadPool(){
-  //gsl_rng_set(r, options->seed);   // Seed reset! ~~
-  int32_t pool_size = read_pool.size();
-  if (!resampled_pool.empty()){
-    resampled_pool.clear();
-  }
+void LikelihoodMaximizer::ResampleReadPool(bool cached_grid){
+  const size_t pool_size = read_pool.size();
+  // GSL overwrites the complete destination in the same draw order.
   resampled_pool.resize(pool_size);
-
-  gsl_ran_sample(r, &resampled_pool[0], pool_size, &read_pool[0], pool_size, sizeof(ReadRecord));
+  gsl_ran_sample(r, resampled_pool.data(), pool_size, read_pool.data(), pool_size, sizeof(ReadRecord));
+  if (cached_grid) {
+    // The grid accumulates from the ordered draw directly. Only the FRR
+    // count term still consults a class; NLopt uses all four below.
+    resampled_frr_class_.Reset();
+    if (frr_class_.GetDataSize())
+      for (const auto& rec : resampled_pool)
+        if (rec.read_type == RC_FRR) resampled_frr_class_.AddData(rec.data);
+    return;
+  }
   
   resampled_enclosing_class_.Reset();
   resampled_frr_class_.Reset();
@@ -211,6 +219,116 @@ void LikelihoodMaximizer::ResampleReadPool(){
   //PrintReadPool();
 }
 
+static inline double combine_likelihoods(const Options& options, double cov,
+                                        double frr, double span, double encl, double flank,
+                                        double frr_count_ll) {
+  return -1 * (options.frr_weight * frr + options.spanning_weight * span +
+               options.enclosing_weight * encl + options.flanking_weight * flank +
+               cov * frr_count_ll);
+}
+
+// A grid search fixes each called allele in turn. A read's contribution to
+// (candidate, fixed) does not depend on how often it is drawn. Keep the
+// original draw order within each class and vectorize across candidates only.
+struct LikelihoodMaximizer::BootstrapGrid {
+  vector<int32_t> alleles;
+  int32_t fixed[2];
+  size_t searches, width;
+  vector<double> terms, sums;
+  vector<unsigned char> failed, stopped;
+
+  void prepare(LikelihoodMaximizer& lm, int32_t a, int32_t b) {
+    fixed[0] = lm.local_ploidy == 2 ? a : 0;
+    fixed[1] = b;
+    searches = lm.local_ploidy == 2 && a != b ? 2 : 1;
+    // InferAlleleList uses the original (not resampled) enclosing evidence.
+    // Its first pass already removed singletons for the MLE. Preserve every
+    // candidate, including duplicates and their original tie-breaking order.
+    lm.InferAlleleList(&alleles, 1, true, fixed[0]);
+    width = searches * alleles.size();
+    terms.resize(lm.read_pool.size() * width);
+    sums.resize((RC_BOUND + 1) * width);
+    for (size_t i = 0; i < lm.read_pool.size(); ++i) {
+      ReadRecord& r = lm.read_pool[i];
+      r.row = i;
+      if (r.read_type == RC_OFFT) continue;
+      auto likelihood = [&](int32_t allele, double* result) {
+        ReadClass* reads = &lm.enclosing_class_;
+        if (r.read_type == RC_BOUND) reads = &lm.flanking_class_;
+        if (r.read_type == RC_FRR) reads = &lm.frr_class_;
+        if (r.read_type == RC_SPAN) reads = &lm.spanning_class_;
+        return reads->GetAlleleLogLikelihood(
+            allele, r.data, lm.read_len, lm.motif_len, lm.ref_count, result);
+      };
+      double fixed_ll[2];
+      bool valid[2];
+      for (size_t s = 0; s < searches; ++s)
+        valid[s] = likelihood(fixed[s], &fixed_ll[s]);
+      for (size_t j = 0; j < alleles.size(); ++j) {
+        double ll;
+        bool ok = likelihood(alleles[j], &ll);
+        for (size_t s = 0; s < searches; ++s) {
+          size_t k = i * width + s * alleles.size() + j;
+          if (!ok || !valid[s]) {
+            // GetClassLogLikelihood keeps only the prefix before its first
+            // failed read. The stopping position depends on the draw order.
+            if (failed.empty()) failed.resize(terms.size());
+            failed[k] = 1;
+          } else {
+            double first = log(ReadClass::allele1_weight_) + ll;
+            terms[k] = lm.local_ploidy == 2
+              ? fast_log_sum_exp(first, log(ReadClass::allele2_weight_) + fixed_ll[s])
+              : first;
+          }
+        }
+      }
+    }
+    if (!failed.empty()) stopped.resize(sums.size());
+  }
+
+  void evaluate(LikelihoodMaximizer& lm, int32_t& small, int32_t& large) {
+    fill(sums.begin(), sums.end(), 0.0);
+    if (failed.empty()) {
+      cpu::kernels().accumulate(lm.resampled_pool.data(), lm.resampled_pool.size(),
+                                width, terms.data(), sums.data());
+    } else {
+      fill(stopped.begin(), stopped.end(), 0);
+      for (const auto& r : lm.resampled_pool) {
+        if (r.read_type == RC_OFFT) continue;
+        const size_t src = r.row * width, dst = r.read_type * width;
+        for (size_t j = 0; j < width; ++j) {
+          stopped[dst + j] |= failed[src + j];
+          if (!stopped[dst + j]) sums[dst + j] += terms[src + j];
+        }
+      }
+    }
+    const int off = lm.offtarget_class_.GetDataSize();
+    const int n_frr = lm.resampled_frr_class_.GetDataSize();
+    int32_t best[2] = {0, 0};
+    for (size_t s = 0; s < searches; ++s) {
+      double minimum = 1000000;
+      for (size_t j = 0; j < alleles.size(); ++j) {
+        size_t k = s * alleles.size() + j;
+        double count_ll = 0;
+        // The count term is a property of this draw, not an individual read.
+        if (lm.options->use_cov && lm.obj_cov > 0 && n_frr > 0)
+          lm.resampled_frr_class_.GetCountLogLikelihood(
+              alleles[j], fixed[s], lm.read_len, lm.motif_len, lm.obj_cov,
+              lm.local_ploidy, 2 * off * lm.offtarget_share, &count_ll);
+        double nll = combine_likelihoods(*lm.options, lm.obj_cov,
+            sums[RC_FRR * width + k], sums[RC_SPAN * width + k],
+            sums[RC_ENCL * width + k], sums[RC_BOUND * width + k], count_ll);
+        if (nll < minimum) {
+          minimum = nll;
+          best[s] = alleles[j];
+        }
+      }
+    }
+    small = best[searches - 1];
+    large = lm.local_ploidy == 2 ? best[0] : 0;
+  }
+};
+
 bool LikelihoodMaximizer::GetConfidenceInterval(const int32_t& all1,
 						const int32_t& all2,
 						const Locus& locus,
@@ -232,9 +350,14 @@ bool LikelihoodMaximizer::GetConfidenceInterval(const int32_t& all1,
   int32_t boot_al1, boot_al2;
   double min_negLike;
   std::vector<int32_t> small_alleles, large_alleles;
+  const bool use_grid = upper_bound - lower_bound <= grid_opt_threshold;
+  BootstrapGrid grid;
+  if (use_grid) grid.prepare(*this, allele1, allele2);
   for (int i = 0; i < num_boot_samp + 1; i++){
-    ResampleReadPool();
-    if (local_ploidy == 2){
+    ResampleReadPool(use_grid);
+    if (use_grid) {
+      grid.evaluate(*this, boot_al1, boot_al2);
+    } else if (local_ploidy == 2){
       OptimizeLikelihood(true, 1, allele1,
 			 offtarget_share, 
 			 &boot_al2_1, &boot_al2_2, &min_negLike);
@@ -377,7 +500,6 @@ bool LikelihoodMaximizer::GetGenotypeNegLogLikelihood(const int32_t& allele1,
 						      const bool& resampled,
 						      double* gt_ll) {
   double frr_count_ll = 0.0, frr_ll, span_ll, encl_ll, flank_ll = 0.0;
-  double count_weight = obj_cov;
   bool use_cov = options -> use_cov;
   int frr_count, offtarget_count = offtarget_class_.GetDataSize();
 
@@ -406,8 +528,7 @@ bool LikelihoodMaximizer::GetGenotypeNegLogLikelihood(const int32_t& allele1,
 					     read_len, motif_len, ref_count, 
 					   local_ploidy, &encl_ll);
 
-    // flanking class overloads GetClassLogLikelihood function
-    flanking_class_.FlankingClass::GetClassLogLikelihood(allele1, allele2, 
+    flanking_class_.GetClassLogLikelihood(allele1, allele2,
     							 read_len, motif_len, ref_count, 
     							 local_ploidy, &flank_ll);
     // TODO Substituting these lines changes optimization result. Find out why?!
@@ -443,8 +564,7 @@ bool LikelihoodMaximizer::GetGenotypeNegLogLikelihood(const int32_t& allele1,
     resampled_enclosing_class_.GetClassLogLikelihood(allele1, allele2, 
 						     read_len, motif_len, ref_count, 
 						     local_ploidy, &encl_ll);
-    // flanking class overloads GetClassLogLikelihood function
-    resampled_flanking_class_.FlankingClass::GetClassLogLikelihood(allele1, allele2, 
+    resampled_flanking_class_.GetClassLogLikelihood(allele1, allele2,
 								   read_len, motif_len, ref_count, 
 								   local_ploidy, &flank_ll); 
     
@@ -460,13 +580,8 @@ bool LikelihoodMaximizer::GetGenotypeNegLogLikelihood(const int32_t& allele1,
     
     }
   }
-  double factor = read_count;
-  factor = 1.0; // Factor is NOT applied to the count term 
-  *gt_ll = -1*(1.0 / factor * (options->frr_weight * frr_ll +
-			       options->spanning_weight * span_ll +
-			       options->enclosing_weight * encl_ll + 
-			       options->flanking_weight * flank_ll) + 
-  	       count_weight * frr_count_ll);
+  *gt_ll = combine_likelihoods(*options, obj_cov, frr_ll, span_ll, encl_ll,
+                               flank_ll, frr_count_ll);
   return true;
 }
 
@@ -672,6 +787,12 @@ bool LikelihoodMaximizer::OptimizeLikelihood(const bool& resampled, const int32_
   // Get list of potential alleles to try
   std::vector<int32_t> allele_list;
   InferAlleleList(&allele_list, ovwr_ploidy, resampled, fix_allele);
+  if (!resampled && upper_bound - lower_bound <= grid_opt_threshold) {
+    // ExtractEnclosingAlleles has finalized the MLE evidence at this point.
+    ReadClass* classes[] = {&frr_class_, &spanning_class_, &enclosing_class_, &flanking_class_};
+    for (auto* reads : classes)
+      reads->PrepareGrid(lower_bound, upper_bound, read_len, motif_len, ref_count);
+  }
   /*
   if (!resampled){
     double gt_ll1;
@@ -752,6 +873,7 @@ bool LikelihoodMaximizer::findBestAlleleListTuple(std::vector<int32_t> allele_li
 LikelihoodMaximizer::~LikelihoodMaximizer() {
   if (options->output_bootstrap) {
     bsfile_.close();
+    if (!bsfile_) PrintMessageDieOnError("Could not write or close bootstrap data", M_ERROR, false);
   }
   gsl_rng_free(r);
 }

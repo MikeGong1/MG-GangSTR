@@ -301,7 +301,8 @@ bool BamInfoExtract::GetInsertSizeDistribution(std::map<std::string, SampleProfi
   
   // Summarize distributions
   ofstream ins_file;
-  ins_file.open((options->outprefix + ".insdata.tab").c_str());  
+  ins_file.open((options->outprefix + ".insdata.tab").c_str());
+  if (!ins_file) PrintMessageDieOnError("Could not open insert size data", M_ERROR, false);
   for (std::set<std::string>::const_iterator it=samples.begin();
        it != samples.end(); it++) {
     std::vector<int32_t> tlen_vec = sample_to_tlens[*it];
@@ -381,6 +382,8 @@ bool BamInfoExtract::GetInsertSizeDistribution(std::map<std::string, SampleProfi
     (*profile)[*it].dist_cdf = dist_cdf;
     (*profile)[*it].dist_integral = dist_integral;
   }
+  ins_file.close();
+  if (!ins_file) PrintMessageDieOnError("Could not write or close insert size data", M_ERROR, false);
   return true;
 }
 

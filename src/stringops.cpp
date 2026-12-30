@@ -22,10 +22,8 @@ std::string uppercase(std::string str){
 }
 
 std::string lowercase(std::string str){
-  std::stringstream res;
-  for (size_t i = 0; i < str.size(); i++)
-    res << static_cast<char>(tolower(str[i]));
-  return res.str();
+  for (char& c : str) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return str;
 }
 
 bool string_starts_with(std::string&s, std::string prefix){
@@ -59,12 +57,12 @@ int length_suffix_match(std::string& s1, std::string& s2){
   return num_matches;
 }
 
-std::string reverse_complement(std::string nucs) {
+std::string reverse_complement(const std::string& nucs) {
   std::string rev;
   size_t size = nucs.size();
   rev.resize(size);
   for (size_t i = 0; i < size; i++) {
-    rev.replace(size-i-1, 1, 1, complement(nucs[i]));
+    rev[size-i-1] = complement(nucs[i]);
   }
   return rev;
 }

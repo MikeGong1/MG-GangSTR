@@ -1,29 +1,25 @@
 // Taken from https://github.com/tfwillems/HipSTR/blob/master/src/bam_io.cpp
 
 #include <sstream>
+#include <cstdlib>
+#include <cstring>
 
 #include "bam_io.h"
+#include "src/cpu_kernels.h"
+#include "htslib/hfile.h"
 //#include "error.h"
 #include "stringops.h"
 
 void BamAlignment::ExtractSequenceFields(){
   int32_t length = b_->core.l_qseq;
-  bases_         = std::string(length, ' ');
-  qualities_     = std::string(length, ' '); 
+  bases_.resize(length);
+  qualities_.resize(length);
   if (length == 0)
     return;
   
-  // Rebuild the quality string
-  // 33 is the reference point for the quality encoding
-  uint8_t* quals = bam_get_qual(b_);
-  for (int32_t i = 0; i < length; ++i)
-    qualities_[i] = (char)(quals[i] + 33);
-  
-  // Rebuild the sequenced bases string
-  uint8_t *bases = bam_get_seq(b_);
-  for (int32_t i = 0; i < length; ++i)
-    bases_[i] = HTSLIB_INT_TO_BASE[bam_seqi(bases, i)];
-  
+  cpu::kernels().decode(length, bam_get_seq(b_), bam_get_qual(b_),
+                        &bases_[0], &qualities_[0]);
+
   // Rebuild the CIGAR operations
   int32_t num_cigar_ops = b_->core.n_cigar;
   uint32_t* cigars      = bam_get_cigar(b_);
@@ -58,7 +54,74 @@ void BamHeader::parse_read_groups(){
   }
 }
 
-bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t end){
+// Keep only the used bytes in the overlap window, not HTSlib's rounded
+// allocation. Without requested qualities the terminal run is all 0xff.
+// Any record with auxiliary data is copied in full.
+void BamCramReader::WindowRead::store(const bam1_t* record, bool no_quality) {
+  core = record->core;
+  id = record->id;
+  end = bam_endpos(record);
+  length = record->l_data;
+  int used = length;
+  if (no_quality && bam_get_aux(record) == record->data + length)
+    used -= core.l_qseq;
+  payload.assign(record->data, record->data + used);
+}
+
+void BamCramReader::WindowRead::restore(bam1_t* record) const {
+  // These are the private, bam_init1-owned buffers of the reader.
+  if (record->m_data < static_cast<uint32_t>(length)) {
+    auto bytes = static_cast<uint8_t*>(std::realloc(record->data, length));
+    if (!bytes) PrintMessageDieOnError("Failed to restore CRAM read", M_ERROR, false);
+    record->data = bytes;
+    record->m_data = length;
+  }
+  record->core = core;
+  record->id = id;
+  record->l_data = length;
+  std::memcpy(record->data, payload.data(), payload.size());
+  if (payload.size() < static_cast<size_t>(length))
+    std::memset(record->data + payload.size(), 0xff, length - payload.size());
+}
+
+bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t end, bool locus){
+  if (locus && in_->is_cram && start >= 0 && end > start && header_->ref_id(chrom) >= 0) {
+    bool seek = !streaming_ || chrom_ != chrom || start < start_;
+#if HTS_VERSION >= 102100
+    // A slice spanning a large gap can materialize many Mb of reference
+    // for no queried record. Use the index only when its first overlapping
+    // container is strictly beyond the current stream position. The query
+    // still starts at the original 0-based coordinate and has no end cap.
+    if (!seek && start > end_) {
+      off_t target;
+      auto fd = in_->fp.cram;
+      if (cram_index_extents(fd, header_->ref_id(chrom), start+1, start+1, &target, nullptr) == 0)
+        seek = target > htell(cram_fd_get_fp(fd));
+    }
+#endif
+    if (seek) {
+      hts_itr_destroy(iter_);
+      iter_ = sam_itr_queryi(idx_, header_->ref_id(chrom), start, INT32_MAX);
+      buffered_ = 0;
+      chrom_ = chrom;
+      min_offset_ = 0;
+    } else {
+      // End coordinates need not be sorted. Compact in input order and keep
+      // the look-ahead record even if the next window ends before it.
+      size_t kept = 0;
+      for (size_t i = 0; i < buffered_; ++i) {
+        if (window_[i]->end > start)
+          window_[kept++].swap(window_[i]);
+      }
+      buffered_ = kept;
+    }
+    start_ = start;
+    end_ = end;
+    cursor_ = 0;
+    streaming_ = iter_ != NULL;
+    return streaming_;
+  }
+  streaming_ = false;
   bool reuse_offset = (min_offset_ != 0 && chrom.compare(chrom_) == 0 && start >= start_);
   if (reuse_offset && first_aln_.GetEndPosition() > start && first_aln_.Position() < end)
     reuse_offset = false;
@@ -67,7 +130,7 @@ bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t e
   region << chrom << ":" << start+1 << "-" << end;
   std::string region_str = region.str();
   hts_itr_destroy(iter_); // Destroy previous allocations
-  iter_ = sam_itr_querys(idx_, hdr_, region_str.c_str());
+  iter_ = sam_itr_querys(idx_, header_->header_, region_str.c_str());
 
   if (iter_ != NULL){
     chrom_ = chrom;
@@ -91,13 +154,31 @@ bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t e
 bool BamCramReader::GetNextAlignment(BamAlignment& aln){
   if (iter_ == NULL) return false;
 
-  if (sam_itr_next(in_, iter_, aln.b_) < 0){
+  if (streaming_) {
+    // The CRAM iterator and GangSTR use half-open [start,end) coordinates.
+    // Stop before the first record at end, keeping it for the next locus.
+    if (cursor_ == buffered_) {
+      // Decode directly into the caller's reusable slot. Only overlaps
+      // and the one-record lookahead require reconstruction on later calls.
+      do {
+        if (sam_itr_next(in_, iter_, aln.b_) < 0) return false;
+      } while (bam_endpos(aln.b_) <= start_);
+      if (buffered_ == window_.size()) window_.emplace_back(new WindowRead);
+      window_[buffered_++]->store(aln.b_, no_quality_);
+      if (aln.b_->core.pos >= end_) return false;
+    } else {
+      const auto& current = *window_[cursor_];
+      if (current.core.pos >= end_) return false;
+      current.restore(aln.b_);
+    }
+    ++cursor_;
+  } else if (sam_itr_next(in_, iter_, aln.b_) < 0){
     hts_itr_destroy(iter_);
     iter_ = NULL;
     return false;
   }
 
-  if (min_offset_ == 0){
+  if (!in_->is_cram && min_offset_ == 0){
     first_aln_  = aln;
     min_offset_ = iter_->curr_off;
   }
@@ -113,10 +194,10 @@ bool BamCramReader::GetNextAlignment(BamAlignment& aln){
 
 
 
-bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int32_t end){
+bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int32_t end, bool locus){
   aln_heap_.clear();
   for (int32_t reader_index = 0; reader_index < bam_readers_.size(); reader_index++){
-    if (!bam_readers_[reader_index]->SetRegion(chrom, start, end))
+    if (!bam_readers_[reader_index]->SetRegion(chrom, start, end, locus))
       return false;
     if (bam_readers_[reader_index]->GetNextAlignment(cached_alns_[reader_index])){
       if (merge_type_ == ORDER_ALNS_BY_POSITION)
@@ -134,12 +215,18 @@ bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int3
 bool BamCramMultiReader::GetNextAlignment(BamAlignment& aln){
   if (aln_heap_.empty())
     return false;
+  if (bam_readers_.size() == 1) {
+    // With a single source the heap only encodes whether we have a record.
+    aln.TakeRaw(cached_alns_[0]);
+    if (!bam_readers_[0]->GetNextAlignment(cached_alns_[0])) aln_heap_.clear();
+    return true;
+  }
   std::pop_heap(aln_heap_.begin(), aln_heap_.end());
   int32_t reader_index = aln_heap_.back().second;
   aln_heap_.pop_back();
 
   // Assign optimal alignment to provided reference
-  aln = cached_alns_[reader_index];
+  aln.TakeRaw(cached_alns_[reader_index]);
 
   // Add reader's next alignment to the cache
   if (bam_readers_[reader_index]->GetNextAlignment(cached_alns_[reader_index])){

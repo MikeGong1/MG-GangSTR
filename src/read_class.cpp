@@ -88,6 +88,28 @@ double ReadClass::InsertSizePDF(int32_t x){
   }
 }
 
+// MLE, Q, GGL and expansion probabilities repeatedly evaluate the same
+// alleles. Store each column in scalar read order, including its first
+// failure boundary, without changing the order of the genotype search.
+void ReadClass::PrepareGrid(int32_t low, int32_t high, int32_t read_len,
+                            int32_t motif_len, int32_t ref_count) {
+  const size_t n = read_class_data_.size();
+  if (!n || high < low) return;
+  grid_low_ = low;
+  valid_rows_.resize(high - low + 1);
+  columns_.resize(n * valid_rows_.size());
+  for (size_t column = 0; column < valid_rows_.size(); ++column) {
+    const int32_t allele = low + static_cast<int32_t>(column);
+    size_t row = 0;
+    for (; row < n; ++row) {
+      if (!GetAlleleLogLikelihood(allele, read_class_data_[row], read_len,
+                                  motif_len, ref_count, &columns_[column * n + row]))
+        break;
+    }
+    valid_rows_[column] = row;
+  }
+}
+
 /*
   Calculates log P(read_class_data_ | <allele1, allele2>) and sets class_ll
 
@@ -102,7 +124,22 @@ bool ReadClass::GetClassLogLikelihood(const int32_t& allele1,
 				      const int32_t& ref_count, const int32_t& ploidy,
 				      double* class_ll) {
   *class_ll = 0;
-  double samp_log_likelihood, a1_ll, a2_ll;
+  const size_t a = allele1 - grid_low_, b = allele2 - grid_low_;
+  if (a < valid_rows_.size() && b < valid_rows_.size()) {
+    const size_t n = read_class_data_.size();
+    const size_t valid = std::min(valid_rows_[a], valid_rows_[b]);
+    const double* first = columns_.data() + a * n;
+    const double* second = columns_.data() + b * n;
+    for (size_t i = 0; i < valid; ++i) {
+      if (ploidy == 2)
+        *class_ll += fast_log_sum_exp(log(allele1_weight_) + first[i],
+                                     log(allele2_weight_) + second[i]);
+      else if (ploidy == 1)
+        *class_ll += log(allele1_weight_) + first[i];
+    }
+    return valid == n;
+  }
+  double a1_ll, a2_ll;
   for (std::vector<int32_t>::iterator data_it = read_class_data_.begin();
        data_it != read_class_data_.end();
        data_it++) {
@@ -172,6 +209,8 @@ bool ReadClass::GetGridBoundaries(int32_t* min_allele, int32_t* max_allele) {
 
 void ReadClass::Reset() {
   read_class_data_.clear();
+  valid_rows_.clear();
+  columns_.clear();
 }
 
 std::size_t ReadClass::GetDataSize() {

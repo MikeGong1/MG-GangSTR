@@ -30,6 +30,7 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <iostream>
 #include <fstream>
+#include <unordered_map>
 
 #include <math.h>
 
@@ -54,12 +55,17 @@ class ReadExtractor {
   // Trim alignment read names
   std::string trim_alignment_name(const BamAlignment& aln) const;
   
+  using ReadPairs = std::unordered_map<std::string, ReadPair>;
+  static bool by_name(const ReadPairs::value_type* a, const ReadPairs::value_type* b) {
+    return a->first < b->first;
+  }
+
   // Process all read pairs
   bool ProcessReadPairs(BamCramMultiReader* bamreader,
 			const Locus& locus, 
 			const int32_t& regionsize,
 			const int32_t& min_match, 
-			std::map<std::string, ReadPair>* read_pairs,
+			ReadPairs* read_pairs,
 			bool custom_read_groups);
 
   // Implemented in BamInfoExtract. TODO delete
@@ -69,20 +75,29 @@ class ReadExtractor {
   //      double* mean, double* std_dev, int32_t* read_len);
 
   // Check if read should be discarded
-  bool FindDiscardedRead(BamAlignment alignment,
+  bool FindDiscardedRead(const BamAlignment& alignment,
 			 const int32_t& chrom_ref_id,
 			 const Locus& locus);
   // Check if read is spanning class
-  bool FindSpanningRead(BamAlignment alignment,
+  bool FindSpanningRead(BamAlignment& alignment,
 			const int32_t& chrom_ref_id,
 			const Locus& locus,
 			int32_t* insert_size);
+  // The sequence is in the orientation being scored. The motif, flanks,
+  // thresholds and scoring scheme are constant within ProcessReadPairs.
+  struct Expansion {
+    int32_t copies, start, end, score;
+    FlankMatchState left, right;
+    ReadEndMatchState begin_match, end_match;
+    bool accepted;
+  };
+  using ExpansionCache = std::unordered_map<std::string, Expansion>;
   // Check single read overlapping repeat area
-  bool ProcessSingleRead(BamAlignment alignment,
+  bool ProcessSingleRead(BamAlignment& alignment,
 			 const int32_t& chrom_ref_id,
 			 const Locus& locus,
 			 const int32_t &min_match,
-			 const bool &off_target_read,
+			 const bool &off_target_read, ExpansionCache& expansions,
 			 int32_t* data_value,
 			 int32_t* nCopy_value,
 			 int32_t* score_value,

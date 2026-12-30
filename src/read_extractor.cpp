@@ -19,6 +19,8 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include <map>
+#include <cstring>
+#include <tuple>
 #include "src/stringops.h"
 #include "src/read_extractor.h"
 #include "src/realignment.h"
@@ -30,6 +32,7 @@ using namespace std;
 ReadExtractor::ReadExtractor(const Options& options_, SampleInfo& sample_info_) : options(options_), sample_info(sample_info_) {
   if (options.output_readinfo) {
     readfile_.open((options.outprefix + ".readinfo.tab").c_str());
+    if (!readfile_) PrintMessageDieOnError("Could not open read information", M_ERROR, false);
   }
   ssw_aligner = new StripedSmithWaterman::Aligner(SSW_MATCH_SCORE, 
                               SSW_MISMATCH_SCORE, 
@@ -52,7 +55,7 @@ bool ReadExtractor::ExtractReads(BamCramMultiReader* bamreader,
   total_processed_reads = 0;
   number_of_samples = sample_likelihood_maximizers.size();
   // This will keep track of information for each read pair
-  std::map<std::string, ReadPair> read_pairs;
+  ReadPairs read_pairs;
   if (!ProcessReadPairs(bamreader, locus, regionsize, min_match, &read_pairs, sample_info.GetIsCustomRG())) {
     return false;
   }
@@ -67,8 +70,13 @@ bool ReadExtractor::ExtractReads(BamCramMultiReader* bamreader,
   int32_t max_bound = 0, median_bound = 0, bound_thresh = 0;
   int32_t max_enclose = 0;
   std::vector<int32_t> bound_vals;
-  for (std::map<std::string, ReadPair>::const_iterator iter = read_pairs.begin();
-       iter != read_pairs.end(); iter++) {
+  // Bounds use only counts, a maximum and a sorted list. Keep names
+  // only for classes consumed below, in the original bootstrap order.
+  std::vector<const ReadPairs::value_type*> ordered;
+  for (auto iter = read_pairs.begin(); iter != read_pairs.end(); ++iter) {
+    if (iter->second.read_type == RC_DISCARD || iter->second.read_type == RC_UNKNOWN)
+      continue;
+    ordered.push_back(&*iter);
     if (iter->second.read_type == RC_SPAN){
       if (iter->second.max_nCopy - 1 > 0){
 	bound_vals.push_back(iter->second.max_nCopy - 1);
@@ -126,9 +134,9 @@ bool ReadExtractor::ExtractReads(BamCramMultiReader* bamreader,
   }
 
   /* Load data into likelihood maximizer */
-  for (std::map<std::string, ReadPair>::const_iterator iter = read_pairs.begin();
-       iter != read_pairs.end(); iter++) {
-    const std::string samp = sample_info.GetSampleFromID(iter->second.rgid);
+  std::sort(ordered.begin(), ordered.end(), by_name);
+  for (const auto* iter : ordered) {
+    const std::string& samp = *iter->second.sample;
     if (iter->second.read_type == RC_SPAN) {
       if (iter->second.data_value < sample_info.GetDistMax(samp)) {
         if (options.output_readinfo) {
@@ -226,15 +234,15 @@ bool ReadExtractor::ExtractReads(BamCramMultiReader* bamreader,
  */
 bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
 				     const Locus& locus, const int32_t& regionsize, const int32_t& min_match,
-				     std::map<std::string, ReadPair>* read_pairs, bool custom_read_group) {
+				     ReadPairs* read_pairs, bool custom_read_group) {
   if (locus.end < locus.start){
     PrintMessageDieOnError("\tLocus end preceeds locus start. Aborting..", M_PROGRESS, options.quiet);
     return false;
   }
+  ExpansionCache expansions;
   // Get bam alignments from the relevant region
-  bamreader->SetRegion(locus.chrom, 
-		       locus.start-regionsize, 
-		       locus.end+regionsize);
+  bamreader->SetRegion(locus.chrom, locus.start-regionsize, locus.end+regionsize,
+                       options.genome_wide);
 
   // Keep track of which file we're processing
   int32_t file_index = 0;
@@ -247,6 +255,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
 
   // Go through each alignment in the region
   BamAlignment alignment;
+  std::string aln_key;
 
   while (bamreader->GetNextAlignment(alignment)) {
     if (total_processed_reads > options.max_processed_reads_per_sample * number_of_samples) {
@@ -254,7 +263,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
       return false;
     }
     std::string read_group;
-    std::string fname = alignment.file_;
+    const std::string& fname = alignment.file_;
     if (debug) {
       std::cerr << "Processing " << alignment.Name() << std::endl;
     }
@@ -263,7 +272,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
     if (alignment.IsSupplementary() || alignment.IsSecondary()) {
       continue;
     }
-    if (!alignment.GetStringTag("RG", read_group) & !custom_read_group) {
+    if (!custom_read_group && !alignment.GetStringTag("RG", read_group)) {
       PrintMessageDieOnError("Could not find read group for " + alignment.Name(), M_WARNING, options.quiet);
       continue;
     }
@@ -277,10 +286,13 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
     }
 
     // Set key to keep track of this mate pair
-    std::string aln_key = file_label + trim_alignment_name(alignment);
+    const char* name = bam_get_qname(alignment.b_);
+    size_t len = std::strlen(name);
+    if (len > 2 && name[len-2] == '/') len -= 2;
+    aln_key.assign(file_label);
+    aln_key.append(name, len);
 
-    /*  Check if read's mate already processed */
-    std::map<std::string, ReadPair>::iterator rp_iter = read_pairs->find(aln_key);
+    auto rp_iter = read_pairs->find(aln_key);
     if (rp_iter != read_pairs->end()) {
       if (debug) {
         std::cerr << "Already found mate  " << alignment.Name()
@@ -289,7 +301,6 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
       }
 
       rp_iter->second.found_pair = true;
-      rp_iter->second.read2 = alignment;
       // We will check the mate in any case (not just UNKONWN) 
       // (to find longer flanking reads or potential FRRs)
       if (rp_iter->second.read_type != RC_FRR && rp_iter->second.read_type != RC_ENCL){ 
@@ -314,7 +325,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
         ReadType read_type;
         SingleReadType srt;
 	
-	if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, false,
+	if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, false, expansions,
 			       &data_value, &nCopy_value, &score_value, &read_type, &srt)) {
 	  continue;
 	}
@@ -364,21 +375,21 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
       continue; // move on to next read
     }
   
+    auto save_pair = [&](ReadType type) -> ReadPair& {
+      ReadPair& pair = (*read_pairs)[std::move(aln_key)];
+      pair.sample = custom_read_group ? &sample_info.GetSampleFromID(fname)
+                                      : &sample_info.GetSampleFromID(fname + ":" + read_group);
+      pair.read_type = type;
+      if (options.rescue_count > 0) pair.read1.reset(new BamAlignment(alignment));
+      return pair;
+    };
     /* Discard read pair if position is irrelevant */
     if (debug) {
       std::cerr << "Checking for discard" << std::endl;
     }
     
     if (FindDiscardedRead(alignment, chrom_ref_id, locus)) {
-      ReadPair read_pair;
-      if (custom_read_group) {
-	read_pair.rgid = fname;
-      } else {
-	read_pair.rgid = fname + ":" + read_group;
-      }
-      read_pair.read_type = RC_DISCARD;
-      read_pair.read1 = alignment;
-      read_pairs->insert(std::pair<std::string, ReadPair>(aln_key, read_pair));
+      save_pair(RC_DISCARD);
       continue;
     }
 
@@ -390,16 +401,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
     }
     int32_t insert_size;
     if (FindSpanningRead(alignment, chrom_ref_id, locus, &insert_size)) {
-      ReadPair read_pair;
-      if (custom_read_group) {
-	read_pair.rgid = fname;
-      } else {
-	read_pair.rgid = fname + ":" + read_group;
-      }
-      read_pair.read_type = RC_SPAN;
-      read_pair.read1 = alignment;
-      read_pair.data_value = insert_size;
-      read_pairs->insert(std::pair<std::string, ReadPair>(aln_key, read_pair));
+      save_pair(RC_SPAN).data_value = insert_size;
       continue;
     }
     //firstpass
@@ -415,43 +417,36 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
     int32_t data_value, score_value;
     int32_t nCopy_value = 0;
     ReadType read_type;
-    ReadPair read_pair;
     SingleReadType srt;
-    if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, false,
+    if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, false, expansions,
 			   &data_value, &nCopy_value, &score_value, &read_type, &srt)) {
       continue;
     }
 
-    if (custom_read_group) {
-      read_pair.rgid = fname;
-    } else {
-      read_pair.rgid = fname + ":" + read_group;
-    }
-    read_pair.read_type = read_type;
-    read_pair.read1 = alignment;
+    ReadPair& read_pair = save_pair(read_type);
     read_pair.data_value = data_value;
     read_pair.max_nCopy = nCopy_value;
-    read_pairs->insert(std::pair<std::string, ReadPair>(aln_key, read_pair));
   }
   /*  Second pass through reads where only one end processed */
-  int32_t num_rescue = 0;
-  for (std::map<std::string, ReadPair>::iterator iter = read_pairs->begin();
-       iter != read_pairs->end(); iter++) {
-    if (iter->second.found_pair || iter->second.read_type == RC_FRR || 
-	iter->second.read_type == RC_ENCL || 
-	iter->second.read_type == RC_DISCARD) {  
-      continue;
+  // Rescue visits the same first eligible names as std::map did.
+  std::vector<ReadPairs::value_type*> rescue;
+  if (options.rescue_count > 0) {
+    for (auto& item : *read_pairs) {
+      const ReadPair& pair = item.second;
+      if (!pair.found_pair && pair.read_type != RC_FRR && pair.read_type != RC_ENCL &&
+          pair.read_type != RC_DISCARD)
+        rescue.push_back(&item);
     }
-    num_rescue++;
-    if (num_rescue > options.rescue_count){
-      continue;
-    }
+    std::sort(rescue.begin(), rescue.end(), by_name);
+    if (rescue.size() > options.rescue_count) rescue.resize(options.rescue_count);
+  }
+  for (auto* iter : rescue) {
 
     if (debug) {
       std::cerr << "Attempting to rescue mate " << iter->first << std::endl;
     }
     BamAlignment matepair;
-    if (!RescueMate(bamreader, iter->second.read1, &matepair)) {
+    if (!RescueMate(bamreader, *iter->second.read1, &matepair)) {
       continue;
     }
     if (matepair.IsSecondary() or matepair.IsSupplementary())
@@ -460,14 +455,13 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
       std::cerr << "Found mate for " << iter->first << std::endl;
     }
     
-    iter->second.read2 = matepair;
 
     iter->second.found_pair = true;
     int32_t data_value, score_value;
     int32_t nCopy_value = 0;
     ReadType read_type;
     SingleReadType srt;
-    if (!ProcessSingleRead(matepair, chrom_ref_id, locus, min_match, false,
+    if (!ProcessSingleRead(matepair, chrom_ref_id, locus, min_match, false, expansions,
 			   &data_value, &nCopy_value, &score_value, &read_type, &srt)) {
       continue;
     }
@@ -484,10 +478,10 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
      
       iter->second.read_type = RC_FRR;
       int32_t data;
-      if (iter->second.read1.Position() < locus.start) {
-        data = locus.start - (iter->second.read1.Position()+read_length);
+      if (iter->second.read1->Position() < locus.start) {
+        data = locus.start - (iter->second.read1->Position()+read_length);
       } else {
-        data = iter->second.read1.Position() - locus.end;
+        data = iter->second.read1->Position() - locus.end;
       }
 
       iter->second.data_value = data;
@@ -551,33 +545,26 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
 	std::string read_group;
 	std::string fname = alignment.file_;
 	if (alignment.IsSecondary() or alignment.IsSupplementary()) {continue;}
-	if (!alignment.GetStringTag("RG", read_group) & !custom_read_group) {continue;}
+	if (!custom_read_group && !alignment.GetStringTag("RG", read_group)) {continue;}
 	// Set key to keep track of this mate pair
 	std::string aln_key = file_label + trim_alignment_name(alignment);
 	int32_t read_length = (int32_t)alignment.QueryBases().size();
 	int32_t data_value, score_value;
 	int32_t nCopy_value = 0;
 	ReadType read_type;
-	ReadPair read_pair;
-	if (custom_read_group) {
-	  read_pair.rgid = fname;
-	} else {
-	  read_pair.rgid = fname + ":" + read_group;
-	}
 	SingleReadType srt;
-	if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, true,
+	if (!ProcessSingleRead(alignment, chrom_ref_id, locus, min_match, true, expansions,
 			       &data_value, &nCopy_value, &score_value, &read_type, &srt)) {
 	  continue;
 	}
 
 	//  Check if read's mate already processed
-	std::map<std::string, ReadPair>::iterator rp_iter = read_pairs->find(aln_key);
+	ReadPairs::iterator rp_iter = read_pairs->find(aln_key);
 	if (rp_iter != read_pairs->end() and rp_iter->second.found_pair){
 	  continue;
 	}
 	if (rp_iter != read_pairs->end()) {
 	  // do another round of rescue maybe?! Currently, naive rescue:
-	  rp_iter->second.read2 = alignment;
 	  if (read_type == RC_FRR or 
 	      srt == SR_UM_POT_IRR or 
 	      srt == SR_IRR //or ((srt == SR_PREFLANK or srt == SR_POSTFLANK) and nCopy_value >= 0.94 * read_length /(int32_t)locus.motif.size())
@@ -605,10 +592,11 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
 	      //or ((srt == SR_PREFLANK or srt == SR_POSTFLANK) and nCopy_value >= 0.94 * read_length /(int32_t)locus.motif.size())
 	    ){
 	    //cerr << "1\t" << locus.chrom << " " << alignment.Name() << endl;
+	    ReadPair& read_pair = (*read_pairs)[aln_key];
+	    read_pair.sample = custom_read_group ? &sample_info.GetSampleFromID(fname)
+                                                 : &sample_info.GetSampleFromID(fname + ":" + read_group);
 	    read_pair.read_type = RC_POT_OFFT;
-	    read_pair.read1 = alignment;
 	    read_pair.data_value = -read_length;
-	    read_pairs->insert(std::pair<std::string, ReadPair>(aln_key, read_pair));
 	  }
 	}
     }
@@ -625,7 +613,7 @@ bool ReadExtractor::ProcessReadPairs(BamCramMultiReader* bamreader,
   See 5.2_filter_spanning_only_core.py second case
   Return true if yes
 */
-bool ReadExtractor::FindDiscardedRead(BamAlignment alignment,
+bool ReadExtractor::FindDiscardedRead(const BamAlignment& alignment,
               const int32_t& chrom_ref_id,
               const Locus& locus) {
   // Get read length
@@ -646,16 +634,17 @@ bool ReadExtractor::FindDiscardedRead(BamAlignment alignment,
    See 5.2_filter_spanning_only_core.py
    Return true if yes
 */
-bool ReadExtractor::FindSpanningRead(BamAlignment alignment,
+bool ReadExtractor::FindSpanningRead(BamAlignment& alignment,
              const int32_t& chrom_ref_id,
              const Locus& locus,
              int32_t* insert_size) {
   // Get read length info
-  int32_t read_length = (int32_t)alignment.QueryBases().size();
+  int32_t read_length = alignment.Length();
   // Similar to 5.2_filter_spanning_only_core.py:57
   // Only includes obvious cases, pre/post flank taken care of elsewhere
-  bool span1 = !alignment.StartsWithSoftClip() && alignment.RefID() == chrom_ref_id && alignment.GetEndPosition() <= locus.start &&
-    alignment.MateRefID() == chrom_ref_id && alignment.MatePosition() >= locus.end - locus.period; // Margin of size period to find reads that are post flaknking by 1-2 base pairs (may not be found with realigner)
+  bool span1 = alignment.RefID() == chrom_ref_id && alignment.GetEndPosition() <= locus.start &&
+    alignment.MateRefID() == chrom_ref_id && alignment.MatePosition() >= locus.end - locus.period &&
+    !alignment.StartsWithSoftClip();
   bool span2 = alignment.RefID() == chrom_ref_id && alignment.Position() >= locus.end &&
     alignment.MateRefID() == chrom_ref_id && alignment.MatePosition() <= locus.start-read_length + locus.period; // Margin of size period to find reads that are pre flaknking by 1-2 base pairs (may not be found with realigner) 
   if (span1 || span2) {
@@ -678,29 +667,23 @@ bool ReadExtractor::FindSpanningRead(BamAlignment alignment,
   
   Return false if something goes wrong
  */
-bool ReadExtractor::ProcessSingleRead(BamAlignment alignment,
+bool ReadExtractor::ProcessSingleRead(BamAlignment& alignment,
 				      const int32_t& chrom_ref_id,
 				      const Locus& locus,
 				      const int32_t &min_match,
-				      const bool &off_target_read,
+				      const bool &off_target_read, ExpansionCache& expansions,
 				      int32_t* data_value,
 				      int32_t* nCopy_value,
 				      int32_t* score_value,
 				      ReadType* read_type,
 				      SingleReadType* srt) {
   total_processed_reads++;
-  /* Pull out sample ID so can get mean/sdev */
-  std::string sample, rgid, rgtag;
-  /* Pull out sample ID so can get mean/sdev */
-  if (sample_info.GetIsCustomRG()) {
-    rgid = alignment.file_ ;
-  } else {
-    if (!alignment.GetStringTag("RG", rgtag)) {
-      PrintMessageDieOnError("Could not find read group ID " + alignment.Name(), M_ERROR, false);
-    }
-    rgid = alignment.file_ + ':' + rgtag;
-  }
-  sample = sample_info.GetSampleFromID(rgid);
+  std::string rgtag;
+  const bool custom = sample_info.GetIsCustomRG();
+  if (!custom && !alignment.GetStringTag("RG", rgtag))
+    PrintMessageDieOnError("Could not find read group ID " + alignment.Name(), M_ERROR, false);
+  const std::string& sample = custom ? sample_info.GetSampleFromID(alignment.file_)
+                                     : sample_info.GetSampleFromID(alignment.file_ + ':' + rgtag);
   *srt = SR_UNKNOWN;
 
   /* If mapped read in vicinity but not close to STR, save for later */
@@ -716,15 +699,14 @@ bool ReadExtractor::ProcessSingleRead(BamAlignment alignment,
     return true;
   }
 
-  int32_t start_pos, start_pos_rev, pos_frr, end_frr, score_frr, mismatches_frr;
-  int32_t end_pos, end_pos_rev;
-  int32_t score = 0, score_rev = 0;
-  int32_t nCopy, nCopy_rev;
-  FlankMatchState fm_pref, fm_posf, fm_pref_rev, fm_posf_rev;
-  ReadEndMatchState re_start, re_end, re_start_rev, re_end_rev;
-  std::string seq = lowercase(alignment.QueryBases());
-  std::string seq_rev = reverse_complement(seq);
-  std::string qual = alignment.Qualities();
+  int32_t start_pos, end_pos, pos_frr, end_frr, score_frr, mismatches_frr;
+  int32_t nCopy, score = 0;
+  FlankMatchState fm_pref, fm_posf;
+  ReadEndMatchState re_start, re_end;
+  std::string seq = alignment.QueryBases();
+  // The BAM decoder emits only uppercase A/C/G/T/N or a space.
+  for (char& base : seq) base |= 0x20;
+  const std::string& qual = alignment.Qualities();
   int32_t read_length = (int32_t)seq.size();
   bool perform_ssw = true;
   // Check if we can get good info from the CIGAR score first
@@ -735,6 +717,7 @@ bool ReadExtractor::ProcessSingleRead(BamAlignment alignment,
   }
   // Check quality before we move on
   if (perform_ssw) {
+    std::string seq_rev = reverse_complement(seq);
     bool realign_fwd = false, realign_rev = false;
     int32_t fwd_str = -1, fwd_tot = -1, rev_str = -1 ,rev_tot = -1;
     find_longest_stretch(seq, locus.motif, &fwd_str, &fwd_tot);
@@ -770,38 +753,39 @@ bool ReadExtractor::ProcessSingleRead(BamAlignment alignment,
       //cout << fwd_str << " " << fwd_tot << " " << seq << endl;
       //cout << rev_str << " " << rev_tot << endl;
     }
-    //    std::cerr << "realigning ssw: " << seq << " " << locus.motif << std::endl;
-    if (realign_fwd){
-      if (!expansion_aware_realign(seq, qual, locus.pre_flank, locus.post_flank, 
-				   locus.motif, min_match, fwd_str, fwd_tot,
-				   ssw_aligner, ssw_filter, ssw_alignment,
-				   &nCopy, &start_pos, &end_pos, 
-				   &score, &fm_pref, &fm_posf, &re_start, &re_end)) {
-	return false;
+    // SSW ignores quality. Reuse only its sequence-dependent answer, never
+    // the CIGAR shortcut, mapping evidence, read classification or random draw.
+    auto search = [&](const std::string& bases, int32_t stretch, int32_t total) -> const Expansion& {
+      auto slot = expansions.emplace(bases, Expansion{});
+      auto& hit = slot.first->second;
+      if (slot.second)
+        hit.accepted = expansion_aware_realign(
+            bases, qual, locus.pre_flank, locus.post_flank, locus.motif, min_match, stretch, total,
+            ssw_aligner, ssw_filter, ssw_alignment, &hit.copies, &hit.start, &hit.end,
+            &hit.score, &hit.left, &hit.right, &hit.begin_match, &hit.end_match);
+      return hit;
+    };
+    const Expansion* best = nullptr;
+    if (realign_fwd) {
+      best = &search(seq, fwd_str, fwd_tot);
+      if (!best->accepted) return false;
+    }
+    if (realign_rev) {
+      const auto& rev = search(seq_rev, rev_str, rev_tot);
+      if (!rev.accepted) return false;
+      if (!best || rev.score > best->score) {
+        best = &rev;
+        seq = seq_rev;
       }
     }
-    if (realign_rev){
-      if (!expansion_aware_realign(seq_rev, qual, locus.pre_flank, locus.post_flank, 
-				   locus.motif, min_match, rev_str, rev_tot,
-				   ssw_aligner, ssw_filter, ssw_alignment,
-				   &nCopy_rev, &start_pos_rev, &end_pos_rev, 
-				   &score_rev, &fm_pref_rev, &fm_posf_rev, &re_start_rev, &re_end_rev)) {
-	return false;
-      }
-    }
-    //        cerr << realign_fwd << "\t" << fwd_tot << " " << score << "\t" << seq << "\t" << start_pos << " " << end_pos << " " << fm_pref << " " << fm_posf << " " << nCopy << endl
-    //      << realign_rev << "\t" << rev_tot << " " << score_rev << "\t" << seq_rev << endl << endl;
-    if ((realign_fwd and score_rev > score) or (realign_rev and !realign_fwd)) {
-      nCopy = nCopy_rev;
-      start_pos = start_pos_rev;
-      score = score_rev;
-      seq = seq_rev;
-      end_pos = end_pos_rev;
-      fm_pref = fm_pref_rev;
-      fm_posf = fm_posf_rev;
-      re_start = re_start_rev;
-      re_end = re_end_rev;
-    }
+    nCopy = best->copies;
+    score = best->score;
+    start_pos = best->start;
+    end_pos = best->end;
+    fm_pref = best->left;
+    fm_posf = best->right;
+    re_start = best->begin_match;
+    re_end = best->end_match;
   }
   *nCopy_value = nCopy;
   *score_value = score;
@@ -978,6 +962,7 @@ std::string ReadExtractor::trim_alignment_name(const BamAlignment& aln) const {
 ReadExtractor::~ReadExtractor() {
   if (options.output_readinfo) {
     readfile_.close();
+    if (!readfile_) PrintMessageDieOnError("Could not write or close read information", M_ERROR, false);
   }
   
   delete ssw_aligner;

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+struct _profile;
+
 namespace StripedSmithWaterman {
 
 struct Alignment {
@@ -38,12 +40,28 @@ struct Alignment {
   };
 };
 
+// Scope one workspace to a single query, scoring scheme and monotonically
+// growing repeat prefix. No state is shared between strands or loci.
+class RepeatPrefix {
+  friend class Aligner;
+  std::vector<int8_t> bases_;
+  _profile* profile_ = nullptr;
+ public:
+  RepeatPrefix() = default;
+  RepeatPrefix(const RepeatPrefix&) = delete;
+  RepeatPrefix& operator=(const RepeatPrefix&) = delete;
+  ~RepeatPrefix();
+};
+
 struct Filter {
+  RepeatPrefix* prefix = nullptr;
+  int32_t prefix_length = 0;
   // NOTE: No matter the filter, those five fields of Alignment will be given anyway.
   //       sw_score; sw_score_next_best; ref_end; query_end; ref_end_next_best.
   // NOTE: Only need score of alignments, please set 'report_begin_position'
   //       and 'report_cigar' false.
 
+  bool primary_only = false;     // The repeat search only consumes the primary score and endpoints.
   bool report_begin_position;    // Give ref_begin and query_begin.
                                  //   If it is not set, ref_begin and query_begin are -1.
   bool report_cigar;             // Give cigar_string and cigar.

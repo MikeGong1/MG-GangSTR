@@ -18,6 +18,7 @@ You should have received a copy of the GNU General Public License
 along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <cstdio>
 #include <getopt.h>
 #include <stdlib.h>
 #include <iostream>
@@ -28,6 +29,7 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 #include "src/bam_info_extract.h"
 #include "src/bam_io.h"
 #include "src/common.h"
+#include "src/cpu_kernels.h"
 #include "src/genotyper.h"
 #include "src/options.h"
 #include "src/ref_genome.h"
@@ -392,10 +394,17 @@ void parse_commandline_options(int argc, char* argv[], Options* options) {
   }
 }
 
-int main(int argc, char* argv[]) {
+struct RunSummary {
+  size_t regions = 0, processed = 0, records = 0;
+  GenomeRegion last = {".", 0, 0};
+};
+
+static void RunGangSTR(int argc, char* argv[], RunSummary& summary) {
   // Set up
   Options options;
   parse_commandline_options(argc, argv, &options);
+  if (getenv("GANGSTR_CPU_REPORT"))
+    cerr << "GangSTR CPU kernels: " << cpu::kernels().name << endl;
   stringstream full_command_ss;
   full_command_ss << "GangSTR-" << GangSTR_VER;
   for (int i = 1; i < argc; i++) {
@@ -424,6 +433,7 @@ int main(int argc, char* argv[]) {
   if (!sample_info.ExtractBamInfo(options, bamreader, region_reader, refgenome)) {
     PrintMessageDieOnError("Error extracting info from BAM file", M_ERROR, false);
   }
+  if (sample_info.GetIsCustomRG()) bamreader.UseCoreFields();
   options.realignment_flanklen = sample_info.GetReadLength();
   // Write out values found for each sample
   sample_info.PrintSampleInfo(options.outprefix + ".samplestats.tab");
@@ -438,6 +448,7 @@ int main(int argc, char* argv[]) {
 
   stringstream ss;
   while (region_reader.GetNextRegion(&locus)) {
+    ++summary.regions;
     if (!options.chrom.empty() && locus.chrom != options.chrom) {continue;}
     if (!options.period.empty() &&
 	std::find(options.period.begin(), options.period.end(), locus.period) == options.period.end()) {
@@ -445,6 +456,11 @@ int main(int argc, char* argv[]) {
     }
     ss.str("");
     ss.clear();
+    // A processed locus need not produce a VCF record.
+    ++summary.processed;
+    summary.last.chrom = locus.chrom;
+    summary.last.start = locus.start;
+    summary.last.end = locus.end;
     ss << "Processing " << locus.chrom << ":" << locus.start;
     PrintMessageDieOnError(ss.str(), M_PROGRESS, options.quiet);
 
@@ -457,7 +473,25 @@ int main(int argc, char* argv[]) {
 
     if (genotyper.ProcessLocus(&bamreader, &locus)) {
       vcfwriter.WriteRecord(locus);
+      ++summary.records;
     }
     locus.Reset();
   };
+}
+
+int main(int argc, char* argv[]) {
+  RunSummary summary;
+  RunGangSTR(argc, argv, summary);
+  // All output streams, including the VCF, must have closed successfully.
+  const char* path = getenv("GANGSTR_IO_RECEIPT");
+  if (path && *path) {
+    FILE* fp = std::fopen(path, "wx");
+    if (!fp) PrintMessageDieOnError("Could not create completion receipt", M_ERROR, false);
+    const int rc = std::fprintf(fp, "GANGSTR_IO_V1\t%zu\t%zu\t%zu\t%s\t%d\t%d\n",
+                                summary.regions, summary.processed, summary.records,
+                                summary.last.chrom.c_str(), summary.last.start, summary.last.end);
+    if (std::fclose(fp) != 0 || rc < 0)
+      PrintMessageDieOnError("Could not write completion receipt", M_ERROR, false);
+  }
+  return 0;
 }

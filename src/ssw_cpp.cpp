@@ -3,6 +3,7 @@
 // Last revision by Mengyao Zhao on 2017-05-30
 
 #include "ssw_cpp.h"
+#include "src/cpu_kernels.h"
 #include "ssw.h"
 
 #include <sstream>
@@ -282,6 +283,10 @@ Aligner::Aligner(const int8_t* score_matrix,
 }
 
 
+RepeatPrefix::~RepeatPrefix() {
+  if (profile_) init_destroy(profile_);
+}
+
 Aligner::~Aligner(void){
   Clear();
 }
@@ -369,35 +374,74 @@ bool Aligner::Align(const char* query, const char* ref, const int& ref_len,
 
   int query_len = strlen(query);
   if (query_len == 0) return false;
-  int8_t* translated_query = new int8_t[query_len];
-  TranslateBase(query, query_len, translated_query);
+  RepeatPrefix* cache = filter.primary_only ? filter.prefix : nullptr;
+  if (cache && cache->bases_.empty()) {
+    cache->bases_.resize(query_len);
+    TranslateBase(query, query_len, cache->bases_.data());
+  }
+  int8_t* translated_query = cache ? cache->bases_.data() : new int8_t[query_len];
+  if (!cache) TranslateBase(query, query_len, translated_query);
 
   // calculate the valid length
   int valid_ref_len = ref_len;
   int8_t* translated_ref = new int8_t[valid_ref_len];
   TranslateBase(ref, valid_ref_len, translated_ref);
 
-
-  const int8_t score_size = 2;
-  s_profile* profile = ssw_init(translated_query, query_len, score_matrix_,
-                                score_matrix_size_, score_size);
+  int8_t score_size = 2;
+  if (filter.primary_only && match_score_ > 0 && gap_opening_penalty_ > 0 &&
+      query_len <= INT16_MAX / match_score_) {
+    // In GangSTR, matches score +2, mismatches -5, and gaps are penalized.
+    // An exact full-length diagonal is optimal; SSW keeps the first end on
+    // ties. Otherwise a lower bound >= 255-bias proves that the original
+    // saturating byte DP will immediately be discarded in favour of words.
+    const int perfect = match_score_ * query_len;
+    const int budget = std::max(0, (perfect + mismatch_penalty_ - 255) /
+                                  (match_score_ + mismatch_penalty_));
+    const auto witness = cpu::kernels().probe(translated_query, query_len, translated_ref,
+                                               valid_ref_len, budget);
+    if (witness.perfect >= 0) {
+      alignment->Clear();
+      alignment->sw_score = perfect;
+      alignment->ref_begin = witness.perfect;
+      alignment->ref_end = witness.perfect + query_len - 1;
+      alignment->query_end = query_len - 1;
+      delete [] translated_ref;
+      if (!cache) delete [] translated_query;
+      return true;
+    }
+    if (witness.saturated) score_size = 1;
+  }
+  s_profile* profile;
+  if (cache) {
+    // A witness can force words for one template but not the next.
+    // The byte and word scans keep separate states up to their last
+    // completed shared columns, never copies of the variable suffix.
+    if (!cache->profile_)
+      cache->profile_ = ssw_init(translated_query, query_len, score_matrix_, score_matrix_size_, 2);
+    profile = cache->profile_;
+    ssw_share_prefix(profile, filter.prefix_length, score_size == 1);
+  } else {
+    profile = ssw_init(translated_query, query_len, score_matrix_, score_matrix_size_, score_size);
+  }
 
   uint8_t flag = 0;
   SetFlag(filter, &flag);
   s_align* s_al = ssw_align(profile, translated_ref, valid_ref_len,
                                  static_cast<int>(gap_opening_penalty_),
-				 static_cast<int>(gap_extending_penalty_),
-				 flag, filter.score_filter, filter.distance_filter, maskLen);
+                                 static_cast<int>(gap_extending_penalty_),
+                                 flag, filter.score_filter, filter.distance_filter,
+                                 filter.primary_only ? -1 : maskLen);
 
   alignment->Clear();
   ConvertAlignment(*s_al, query_len, alignment);
-  alignment->mismatches = CalculateNumberMismatch(&*alignment, translated_ref, translated_query, query_len);
+  if (!filter.primary_only)
+    alignment->mismatches = CalculateNumberMismatch(alignment, translated_ref, translated_query, query_len);
 
   // Free memory
-  delete [] translated_query;
+  if (!cache) delete [] translated_query;
   delete [] translated_ref;
   align_destroy(s_al);
-  init_destroy(profile);
+  if (!cache) init_destroy(profile);
 
   return true;
 }

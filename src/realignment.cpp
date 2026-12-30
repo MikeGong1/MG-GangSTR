@@ -19,6 +19,7 @@ along with GangSTR.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "src/realignment.h"
+#include "src/cpu_kernels.h"
 #include <algorithm>
 #include <sstream>
 #include <iostream>
@@ -29,38 +30,7 @@ bool find_longest_stretch(const std::string& seq,
 			  const std::string& motif,
 			  int32_t* nCopy_stretch,
 			  int32_t* nCopy_total){
-  int32_t read_len = (int32_t)seq.size();
-  int32_t period = (int32_t)motif.size();
-  bool motif_found;
-  bool on_stretch = false;
-  int32_t longest_stretch = 0, current_stretch = 0, total = 0;
-  for (int i = 0; i < read_len - period; i++){
-    motif_found = true;
-    for (int j = 0; j < period; j++){
-      if (motif[j] != seq[i + j]){
-        on_stretch = false;
-        motif_found = false;
-        break;
-      }
-    }
-    if (motif_found){
-      total++;
-      i+=period-1;
-      if (on_stretch){
-        current_stretch++;
-      }
-      else{
-        on_stretch = true;
-        current_stretch = 1;
-      }
-    }
-    if (current_stretch > longest_stretch){
-      longest_stretch = current_stretch;
-    }
-  }
-  *nCopy_stretch = longest_stretch;
-  *nCopy_total = total;
-  return true;
+  return cpu::kernels().stretch(seq, motif, nCopy_stretch, nCopy_total);
 }
 
 bool expansion_aware_realign(const std::string& seq,
@@ -110,7 +80,6 @@ bool expansion_aware_realign(const std::string& seq,
   int32_t current_nCopy, current_num_mismatch;
   int32_t prev_score = 0;
   int32_t prev_prev_score = -1;
-  std::string template_sub, sequence_sub;
   int32_t current_score_run = 0;
   MARGIN = 1 * period;
 
@@ -149,19 +118,32 @@ bool expansion_aware_realign(const std::string& seq,
 
 
   //cerr << min_nCopy << " ";
-  for (current_nCopy=min_nCopy; 
-       current_nCopy<(int32_t)(total_nCopy * 1.1)+2; 
+  // This search reads scores and endpoints only. Keep the full CIGAR and
+  // mismatch calculation for the separate FRR test in ProcessSingleRead.
+  StripedSmithWaterman::Filter endpoints = *filter;
+  StripedSmithWaterman::RepeatPrefix shared;
+  endpoints.prefix = &shared;
+  endpoints.report_cigar = false;
+  endpoints.primary_only = true;
+  const int32_t stop = static_cast<int32_t>(total_nCopy * 1.1) + 2;
+  std::string prefix = pre_flank;
+  for (int i = 0; i < min_nCopy; ++i) prefix += motif;
+  for (current_nCopy=min_nCopy;
+       current_nCopy < stop;
        current_nCopy++) {
-    std::stringstream var_realign_ss;
-    var_realign_ss << pre_flank;
-    for (int i = 0; i<current_nCopy; i++) {
-      var_realign_ss << motif;
-    }
-    var_realign_ss << post_flank;
-    std::string var_realign_string = var_realign_ss.str();
+    // Every template is scored. Reverse DP only supplies the start of a
+    // strict new best or the final template (which defines both flanks).
+    // A fourth equal score can stop the loop; a perfect score always wins
+    // on first encounter. score_filter only controls reverse DP in SSW.
+    const bool may_stop = current_nCopy+1 == stop || current_score_run >= 2;
+    const int trace_from = may_stop ? MIN_INTERMEDIATE_SCORE : std::max(MIN_INTERMEDIATE_SCORE, max_score+1);
+    endpoints.score_filter = std::min<int32_t>(trace_from, UINT16_MAX);
+    endpoints.prefix_length = prefix.size();
+    std::string var_realign_string = prefix + post_flank;
+    prefix += motif;
    
     if (!striped_smith_waterman(var_realign_string, seq, qual,
-				aligner, filter, alignment,
+				aligner, &endpoints, alignment,
 				&current_start_pos, &current_end_pos, &current_score, &current_num_mismatch)) {
       return false;
     }
@@ -172,41 +154,6 @@ bool expansion_aware_realign(const std::string& seq,
       return false;
     }
 
-    // Flank match check
-    // Preflank
-    if (read_len - current_start_pos - min_match >= 0 &&
-	read_len - current_start_pos + min_match <= read_len){ //Full match is possible
-      sequence_sub = seq.substr(read_len - current_start_pos - min_match, 2 * min_match);
-      template_sub = var_realign_string.substr(read_len - min_match, 2 * min_match);
-      if (sequence_sub == template_sub){
-	*fm_pref = FM_COMPLETE;
-      }
-      else{
-	*fm_pref = FM_NOMATCH;
-      }
-    }
-    else{
-      *fm_pref = FM_NOMATCH;
-    }
-    // Postflank
-    if (read_len - current_start_pos + current_nCopy * period + min_match <= read_len &&
-	read_len - current_start_pos + current_nCopy * period - min_match >= 0){ //Full match is possible
-      sequence_sub = seq.substr(read_len - current_start_pos + current_nCopy * period - min_match, 2 * min_match);
-      template_sub = var_realign_string.substr(read_len + current_nCopy * period - min_match, 2 * min_match);
-      
-      if (sequence_sub == template_sub){
-	*fm_posf = FM_COMPLETE;
-      }
-      else{
-	*fm_posf = FM_NOMATCH;
-      }
-    }
-    else{
-      *fm_posf = FM_NOMATCH;
-    }
-
-
-    
     if (current_score > max_score) {
       second_best_score = max_score;
       second_best_nCopy = max_nCopy;
@@ -216,22 +163,22 @@ bool expansion_aware_realign(const std::string& seq,
       max_end_pos = current_end_pos;
     }
   
-    /*    if (*fm_pref == FM_COMPLETE && *fm_posf == FM_COMPLETE){
-      break;
-      } */ // Why not continue if there is a better match?
     if (current_score == prev_score)
       current_score_run++;
     else
-      current_score_run=0;
+      current_score_run = 0;
 
-    // Stop if score is relatively high, but lower than max
-    if (current_score > 0.7 * SSW_MATCH_SCORE * read_len and 
-	current_score <= max_score and
-	current_score_run > 2){
-      //max_nCopy--;
-      break;
-    }
-    if (current_score == read_len*SSW_MATCH_SCORE) {
+    const bool plateau = current_score > 0.7 * SSW_MATCH_SCORE * read_len &&
+                         current_score <= max_score && current_score_run > 2;
+    if (current_nCopy+1 == stop || plateau || current_score == read_len*SSW_MATCH_SCORE) {
+      const int before = read_len - current_start_pos;
+      const int after = before + current_nCopy*period;
+      auto complete = [&](int at, int ref) {
+        return at-min_match >= 0 && at+min_match <= read_len &&
+               seq.compare(at-min_match, 2*min_match, var_realign_string, ref-min_match, 2*min_match) == 0;
+      };
+      *fm_pref = complete(before, read_len) ? FM_COMPLETE : FM_NOMATCH;
+      *fm_posf = complete(after, read_len + current_nCopy*period) ? FM_COMPLETE : FM_NOMATCH;
       break;
     }
     prev_prev_score = prev_score;
@@ -669,7 +616,7 @@ bool cigar_realignment(BamAlignment& aln,
 
   // check that not too close to ends
   size_t span = 0;
-  std::vector<CigarOp> cigar_list = aln.CigarData();
+  const std::vector<CigarOp>& cigar_list = aln.CigarData();
   if (cigar_list.size() == 0) return false;
   for (size_t i = 0; i < cigar_list.size(); i++) {
     const int& s = cigar_list.at(i).Length;
@@ -709,7 +656,7 @@ bool cigar_realignment(BamAlignment& aln,
   copy_aln.TrimAlignment(min_read_start, max_read_stop);
 
   // set diff from ref
-  std::vector<CigarOp> str_cigar_list = copy_aln.CigarData();
+  const std::vector<CigarOp>& str_cigar_list = copy_aln.CigarData();
   int diff_from_ref = 0;
   for (size_t i = 0; i < str_cigar_list.size(); i++) {
     if (str_cigar_list.at(i).Type == 'I') {

@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <vector>
 #include <sys/stat.h>
@@ -92,6 +93,19 @@ class BamAlignment {
     qualities_ = aln.qualities_;
     cigar_ops_ = aln.cigar_ops_;
     return *this;
+  }
+
+  // The raw prefetch slot is refilled immediately. Exchange only the BAM
+  // buffers and retain the consumer's string and CIGAR capacity.
+  void TakeRaw(BamAlignment& src) {
+    assert(!src.built_);
+    std::swap(b_, src.b_);
+    file_ = src.file_;
+    length_ = src.length_;
+    pos_ = src.pos_;
+    end_pos_ = src.end_pos_;
+    built_ = false;
+    cigar_ops_.clear();
   }
 
   ~BamAlignment(){
@@ -370,8 +384,8 @@ class BamHeader {
  public:
   bam_hdr_t *header_;
 
-  explicit BamHeader(bam_hdr_t *header){
-    header_ = bam_hdr_dup(header);
+  explicit BamHeader(bam_hdr_t *header, bool take_ownership = false){
+    header_ = take_ownership ? header : bam_hdr_dup(header);
     for (int32_t i = 0; i < header_->n_targets; i++){
       seq_names_.push_back(std::string(header_->target_name[i]));
       seq_lengths_.push_back(header_->target_len[i]);
@@ -438,7 +452,6 @@ class BamHeader {
 class BamCramReader {
  private:
   samFile   *in_;
-  bam_hdr_t *hdr_;
   hts_idx_t *idx_;
   std::string path_;
   BamHeader*  header_;
@@ -449,6 +462,23 @@ class BamCramReader {
   int32_t     start_;      // Start pos
   uint64_t    min_offset_; // Offset after first alignment
   BamAlignment first_aln_; // First alignment
+
+  // Each indexed CRAM reader owns its decoded window. Only primary locus
+  // queries share it; calibration, mate rescue and off-target queries seek.
+  struct WindowRead {
+    bam1_core_t core;
+    uint64_t id;
+    int64_t end;
+    int length;
+    std::vector<uint8_t> payload;
+    void store(const bam1_t* record, bool no_quality);
+    void restore(bam1_t* record) const;
+  };
+  std::vector<std::unique_ptr<WindowRead>> window_;
+  bool no_quality_ = false;
+  size_t cursor_ = 0, buffered_ = 0;
+  int32_t end_ = 0;
+  bool streaming_ = false;
 
   // Private unimplemented copy constructor and assignment operator to prevent operations
   BamCramReader(const BamCramReader& other);
@@ -491,9 +521,10 @@ class BamCramReader {
     }
     
     // Read the header
-    if ((hdr_ = sam_hdr_read(in_)) == 0)
+    bam_hdr_t* hdr = sam_hdr_read(in_);
+    if (!hdr)
       PrintMessageDieOnError("Failed to read the header for file " + path, M_ERROR, false);
-    header_ = new BamHeader(hdr_);
+    header_ = new BamHeader(hdr, true);
 
     // Open the index
     idx_ = sam_index_load(in_, path.c_str());
@@ -507,9 +538,19 @@ class BamCramReader {
 
   const BamHeader* bam_header() const { return header_; }
   const std::string& path()     const { return path_;   }
+
+  void UseCoreFields() {
+    // Applied only after calibration with file-based groups. The SSW path
+    // consumes bases, not MAPQ/QUAL. Its CIGAR-only trim stops at a score
+    // strictly above '~', unreachable for SAM qualities or missing QUAL.
+    const int fields = SAM_QNAME | SAM_FLAG | SAM_RNAME | SAM_POS |
+                       SAM_CIGAR | SAM_RNEXT | SAM_PNEXT | SAM_TLEN | SAM_SEQ;
+    if (in_->is_cram && hts_set_opt(in_, CRAM_OPT_REQUIRED_FIELDS, fields) != 0)
+      PrintMessageDieOnError("Cannot select CRAM core fields", M_ERROR, false);
+    no_quality_ = in_->is_cram;
+  }
   
   ~BamCramReader(){
-    bam_hdr_destroy(hdr_);
     delete header_;
     sam_close(in_);
 
@@ -522,7 +563,7 @@ class BamCramReader {
 
   bool GetNextAlignment(BamAlignment& aln);
   
-  bool SetRegion(const std::string& chrom, int32_t start, int32_t end);
+  bool SetRegion(const std::string& chrom, int32_t start, int32_t end, bool locus = false);
 };
 
 
@@ -568,6 +609,10 @@ class BamCramMultiReader {
 
   int get_merge_type() const { return merge_type_; }
 
+  void UseCoreFields() {
+    for (auto* reader : bam_readers_) reader->UseCoreFields();
+  }
+
   const BamHeader* bam_header() const {
     return bam_readers_[0]->bam_header();
   }
@@ -578,7 +623,7 @@ class BamCramMultiReader {
     PrintMessageDieOnError("Invalid file index provided to bam_header() function", M_ERROR, false);
   }
 
-  bool SetRegion(const std::string& chrom, int32_t start, int32_t end);
+  bool SetRegion(const std::string& chrom, int32_t start, int32_t end, bool locus = false);
 
   bool GetNextAlignment(BamAlignment& aln);
 };
